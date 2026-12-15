@@ -1,0 +1,11 @@
+/*
+
+!/src/
+
+!/.gitignore
+!/build.zig
+!/build.zig.zon
+!/README.md
+!/LICENSE.txt
+!/win32.manifest
+
