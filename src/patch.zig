@@ -6,7 +6,6 @@ const camera = @import("camera.zig");
 extern "kernel32" fn OutputDebugStringA([*:0]const u8) callconv(.winapi) void;
 extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?windows.HANDLE;
 extern "kernel32" fn SetThreadPriority(windows.HANDLE, i32) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 
 const CreateDxgiFactory = *const fn (?*const anyopaque, ?*?*anyopaque) callconv(.winapi) i32;
 const check_rva = 0x48F2560;
@@ -57,6 +56,7 @@ fn checkReplacement(_: usize) callconv(.c) bool {
 
 fn scanCameraConfig(_: ?*anyopaque) callconv(.winapi) u32 {
     _ = SetThreadPriority(windows.GetCurrentThread(), -2);
+    camera.prepareScanWake();
     var found_normal = false;
     var found_zoom = false;
     var center_hooked = false;
@@ -86,6 +86,6 @@ fn scanCameraConfig(_: ?*anyopaque) callconv(.winapi) u32 {
             OutputDebugStringA("vantage: npc fade suppression installed\n");
             found_npc = true;
         }
-        Sleep(if (found_normal and found_zoom and center_hooked and found_dither and found_npc) 30_000 else 5_000);
+        camera.waitForScan(if (found_normal and found_zoom and center_hooked and found_dither and found_npc) 30_000 else 5_000);
     }
 }
