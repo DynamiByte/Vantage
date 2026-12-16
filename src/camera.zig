@@ -9,6 +9,12 @@ extern "kernel32" fn VirtualQuery(?*const anyopaque, *MemoryRegion, usize) callc
 extern "kernel32" fn ReadProcessMemory(windows.HANDLE, ?*const anyopaque, *anyopaque, usize, ?*usize) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn WriteProcessMemory(windows.HANDLE, ?*anyopaque, *const anyopaque, usize, ?*usize) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn VirtualProtect(?*anyopaque, usize, u32, *u32) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn AcquireSRWLockExclusive(*usize) callconv(.winapi) void;
+extern "kernel32" fn ReleaseSRWLockExclusive(*usize) callconv(.winapi) void;
+extern "kernel32" fn CreateEventW(?*anyopaque, windows.BOOL, windows.BOOL, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn SetEvent(windows.HANDLE) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
+extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 
 // camera configs
 
@@ -32,10 +38,23 @@ const widened_pitch: f64 = 89.9;
 
 var buffer: [scan_size]u8 align(8) = undefined;
 var config_layout: ?reflection.CameraConfig = null;
-const OffsetSlot = struct { address: usize, original: f64, spring: f32, fov: f32 };
+const OffsetSlot = struct { address: usize, original: f64, probe: f32, spring: f32, fov: f32 };
 var offset_slots: [128]OffsetSlot = undefined;
 var offset_count: usize = 0;
-var center_factor_bits: u64 = 0;
+var offset_lock: usize = 0;
+var applied_center_factor: f64 = 0;
+var scan_event: usize = 0;
+
+pub fn prepareScanWake() void {
+    const event = CreateEventW(null, .FALSE, .FALSE, null) orelse return;
+    @atomicStore(usize, &scan_event, @intFromPtr(event), .release);
+}
+
+pub fn waitForScan(timeout: u32) void {
+    const event = @atomicLoad(usize, &scan_event, .acquire);
+    if (event == 0) return Sleep(timeout);
+    _ = WaitForSingleObject(@ptrFromInt(event), timeout);
+}
 
 pub const Counts = struct { normal: usize = 0, zoom: usize = 0, npc: usize = 0 };
 
@@ -45,6 +64,7 @@ pub fn scanConfig() Counts {
         config_layout = reflection.cameraConfig(image) orelse return .{};
     }
     const layout = config_layout.?;
+    pruneOffsetSlots();
     var patched: Counts = .{};
     var address: usize = 0x10000;
     while (true) {
@@ -88,8 +108,8 @@ fn scanChunk(base: usize, bytes: []const u8, layout: reflection.CameraConfig) Co
         if (npc_class != 0 and class == npc_class and patchNPCConfig(base + offset - 0x10)) patched.npc += 1;
         const minimum = float64(bytes, offset + layout.pitch);
         const maximum = float64(bytes, offset + layout.pitch + 8);
-        const normal = minimum == -60.0 and maximum == 35.0;
-        const zoom = minimum == -50.0 and maximum == 20.0;
+        const normal = minimum == -60.0 and (maximum == 35.0 or maximum == widened_pitch);
+        const zoom = minimum == -50.0 and (maximum == 20.0 or maximum == widened_pitch);
         if (!normal and !zoom) continue;
         if (!(@abs(float64(bytes, offset + layout.yaw) + 180.0) <= 0.01 and
             @abs(float64(bytes, offset + layout.yaw + 8) - 180.0) <= 0.01)) continue;
@@ -103,45 +123,70 @@ fn scanChunk(base: usize, bytes: []const u8, layout: reflection.CameraConfig) Co
         const upper_address = base + offset + layout.pitch + 8;
         var current: f64 = undefined;
         if (ReadProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(upper_address), &current, @sizeOf(f64), null) == .FALSE or current != maximum) continue;
-        if (WriteProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(upper_address), &widened_pitch, @sizeOf(f64), null) != .FALSE) {
-            if (normal) {
-                patched.normal += 1;
-                const y = float64(bytes, offset + layout.socket_y);
-                if ((y == 40.0 and spring == 150.0 and fov == 80.0) or
-                    (y == 70.0 and spring == 220.0 and fov == 90.0))
-                    addOffsetSlot(base + offset, y, spring, fov);
-            } else patched.zoom += 1;
-        }
+        if (maximum != widened_pitch and
+            WriteProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(upper_address), &widened_pitch, @sizeOf(f64), null) == .FALSE) continue;
+        if (normal) {
+            patched.normal += 1;
+            const y = float64(bytes, offset + layout.socket_y);
+            if ((y == 40.0 and spring == 150.0 and fov == 80.0) or
+                (y == 70.0 and spring == 220.0 and fov == 90.0))
+                addOffsetSlot(base + offset, y, probe, spring, fov);
+        } else patched.zoom += 1;
     }
     return patched;
 }
 
-fn addOffsetSlot(address: usize, original: f64, spring: f32, fov: f32) void {
-    const count = @atomicLoad(usize, &offset_count, .acquire);
-    if (count == offset_slots.len) return;
-    offset_slots[count] = .{ .address = address, .original = original, .spring = spring, .fov = fov };
-    @atomicStore(usize, &offset_count, count + 1, .release);
-    const factor: f64 = @bitCast(@atomicLoad(u64, &center_factor_bits, .acquire));
-    if (factor != 0) writeOffset(offset_slots[count], original * (1 - factor));
+fn addOffsetSlot(address: usize, original: f64, probe: f32, spring: f32, fov: f32) void {
+    AcquireSRWLockExclusive(&offset_lock);
+    defer ReleaseSRWLockExclusive(&offset_lock);
+    for (offset_slots[0..offset_count]) |slot| if (slot.address == address) return;
+    if (offset_count == offset_slots.len) return;
+    const slot: OffsetSlot = .{ .address = address, .original = original, .probe = probe, .spring = spring, .fov = fov };
+    offset_slots[offset_count] = slot;
+    offset_count += 1;
+    if (applied_center_factor != 0) writeOffset(slot, original * (1 - applied_center_factor));
 }
 
 pub fn setCenterFactor(factor: f64) void {
-    const bits: u64 = @bitCast(factor);
-    if (@atomicLoad(u64, &center_factor_bits, .acquire) == bits) return;
-    @atomicStore(u64, &center_factor_bits, bits, .release);
-    const count = @atomicLoad(usize, &offset_count, .acquire);
-    for (offset_slots[0..count]) |slot| writeOffset(slot, slot.original * (1 - factor));
+    AcquireSRWLockExclusive(&offset_lock);
+    defer ReleaseSRWLockExclusive(&offset_lock);
+    if (applied_center_factor == factor) return;
+    applied_center_factor = factor;
+    for (offset_slots[0..offset_count]) |slot| writeOffset(slot, slot.original * (1 - factor));
+}
+
+fn pruneOffsetSlots() void {
+    AcquireSRWLockExclusive(&offset_lock);
+    defer ReleaseSRWLockExclusive(&offset_lock);
+    var index: usize = 0;
+    while (index < offset_count) {
+        if (readOffset(offset_slots[index]) != null) {
+            index += 1;
+        } else {
+            offset_count -= 1;
+            offset_slots[index] = offset_slots[offset_count];
+        }
+    }
+}
+
+fn readOffset(slot: OffsetSlot) ?f64 {
+    const layout = config_layout orelse return null;
+    var bytes: [512]u8 = undefined;
+    const length = layout.span;
+    if (ReadProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(slot.address), &bytes, length, null) == .FALSE) return null;
+    if (!(@abs(float64(&bytes, layout.yaw) + 180.0) <= 0.01 and
+        @abs(float64(&bytes, layout.yaw + 8) - 180.0) <= 0.01) or
+        float64(&bytes, layout.pitch) != -60.0 or float64(&bytes, layout.pitch + 8) != widened_pitch or
+        float32(&bytes, layout.probe) != slot.probe or
+        float32(&bytes, layout.spring) != slot.spring or float32(&bytes, layout.fov) != slot.fov) return null;
+    const current = float64(&bytes, layout.socket_y);
+    if (!(current >= 0 and current <= slot.original)) return null;
+    return current;
 }
 
 fn writeOffset(slot: OffsetSlot, value: f64) void {
     const layout = config_layout orelse return;
-    var bytes: [512]u8 = undefined;
-    const length = layout.span;
-    if (ReadProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(slot.address), &bytes, length, null) == .FALSE) return;
-    if (float64(&bytes, layout.pitch) != -60.0 or float64(&bytes, layout.pitch + 8) != widened_pitch or
-        float32(&bytes, layout.spring) != slot.spring or float32(&bytes, layout.fov) != slot.fov) return;
-    const current = float64(&bytes, layout.socket_y);
-    if (!(current >= 0 and current <= slot.original)) return;
+    const current = readOffset(slot) orelse return;
     if (current == value) return;
     _ = WriteProcessMemory(windows.GetCurrentProcess(), @ptrFromInt(slot.address + layout.socket_y), &value, @sizeOf(f64), null);
 }
@@ -160,6 +205,8 @@ const UpdateCamera = *const fn (*anyopaque, f32) callconv(.winapi) void;
 const signature = [_]u8{ 0x40, 0x55, 0x53, 0x56, 0x48, 0x8d, 0xac, 0x24, 0xd0, 0xd5, 0xff, 0xff, 0xb8, 0x30, 0x2b, 0x00, 0x00 };
 const center_start: f64 = 40.0;
 const center_stop: f64 = 35.0;
+const scan_start: f64 = 30.0;
+const scan_stop: f64 = 25.0;
 const transition_duration: f64 = 1.0;
 
 var original_update: UpdateCamera = undefined;
@@ -168,6 +215,7 @@ var center_factor: f64 = 0;
 var transition_from: f64 = 0;
 var transition_target: f64 = 0;
 var transition_elapsed: f64 = transition_duration;
+var scan_armed = true;
 
 pub fn installCenter() bool {
     const image = Image.current() orelse return false;
@@ -230,6 +278,12 @@ fn updateCamera(manager: *anyopaque, delta: f32) callconv(.winapi) void {
     if ((position.*[0] != 0 or position.*[1] != 0 or position.*[2] != 0) and
         std.math.isFinite(pitch.*) and std.math.isFinite(delta) and delta > 0)
     {
+        if (pitch.* <= scan_stop) scan_armed = true;
+        if (pitch.* >= scan_start and scan_armed) {
+            scan_armed = false;
+            const event = @atomicLoad(usize, &scan_event, .acquire);
+            if (event != 0) _ = SetEvent(@ptrFromInt(event));
+        }
         const target: f64 = if (pitch.* >= center_start) 1 else if (pitch.* <= center_stop) 0 else transition_target;
         if (target != transition_target) {
             transition_from = center_factor;
