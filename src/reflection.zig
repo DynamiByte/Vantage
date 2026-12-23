@@ -41,14 +41,19 @@ pub const Image = struct {
     }
 
     pub fn find(self: Image, start: usize, needle: []const u8) ?usize {
-        if (needle.len == 0 or needle.len > 64) return null;
-        var chunk: [4096]u8 = undefined;
+        const max_needle_length = 64;
+        if (needle.len == 0 or needle.len > max_needle_length) return null;
+        var chunk: [4096 + max_needle_length - 1]u8 = undefined;
+        var carry_len: usize = 0;
         var address = @max(start, self.base);
-        while (self.contains(address, needle.len)) {
+        while (self.contains(address, 1)) {
             const length = @min(4096 - address % 4096, self.base + self.size - address);
-            if (self.read(address, chunk[0..length])) {
-                if (std.mem.indexOf(u8, chunk[0..length], needle)) |at| return address + at;
-            }
+            if (self.read(address, chunk[carry_len..][0..length])) {
+                const available = carry_len + length;
+                if (std.mem.indexOf(u8, chunk[0..available], needle)) |at| return address - carry_len + at;
+                carry_len = @min(needle.len - 1, available);
+                std.mem.copyForwards(u8, chunk[0..carry_len], chunk[available - carry_len .. available]);
+            } else carry_len = 0;
             address += length;
         }
         return null;
@@ -64,6 +69,16 @@ pub const Image = struct {
         return null;
     }
 };
+
+test "find signature across page boundary" {
+    var bytes: [8192]u8 align(4096) = @splat(0);
+    const needle = "SetIgnoreDither\x00";
+    @memcpy(bytes[4090..][0..needle.len], needle);
+    var image: Image = .{ .base = @intFromPtr(&bytes), .size = bytes.len };
+    try std.testing.expectEqual(image.base + 4090, image.find(image.base, needle).?);
+    image.size = 4090 + needle.len;
+    try std.testing.expectEqual(image.base + 4090, image.find(image.base, needle).?);
+}
 
 pub fn packedCode(signature: []const u8) ?usize {
     var path: [32768]u16 = undefined;
