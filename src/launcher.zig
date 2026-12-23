@@ -16,6 +16,8 @@ extern "kernel32" fn GetExitCodeThread(windows.HANDLE, *u32) callconv(.winapi) w
 extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn TerminateProcess(windows.HANDLE, u32) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) windows.BOOL;
 
 const mem_commit = 0x1000;
 const mem_reserve = 0x2000;
@@ -23,6 +25,7 @@ const mem_release = 0x8000;
 const page_readwrite = 0x04;
 const wait_object_0 = 0;
 const infinite = 0xffffffff;
+const std_error_handle = 0xfffffff4;
 
 pub fn main() void {
     var executable_path: [32768]u16 = undefined;
@@ -86,9 +89,14 @@ fn abort(process: windows.HANDLE, comptime message: [:0]const u8, error_code: ?u
 }
 
 fn fail(comptime message: [:0]const u8, error_code: ?u32) noreturn {
-    if (error_code) |code|
-        std.debug.print("{s} (Win32 {d})\n", .{ message, code })
+    var buffer: [message.len + 20]u8 = undefined;
+    const line: []const u8 = if (error_code) |code|
+        std.fmt.bufPrint(&buffer, message ++ " (Win32 {d})\n", .{code}) catch unreachable
     else
-        std.debug.print("{s}\n", .{message});
+        message ++ "\n";
+    if (GetStdHandle(std_error_handle)) |stderr| {
+        var written: u32 = 0;
+        _ = WriteFile(stderr, line.ptr, @intCast(line.len), &written, null);
+    }
     std.process.exit(1);
 }
